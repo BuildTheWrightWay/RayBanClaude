@@ -38,7 +38,8 @@ final class SessionViewModel: ObservableObject {
             guard config != oldValue else { return }
             applyConfig()
             config.save()
-            if config.wakeWordEnabled != oldValue.wakeWordEnabled, state == .idle || state == .standby { goIdle() }
+            if config.wakeWordEnabled != oldValue.wakeWordEnabled || config.glassesBatterySaver != oldValue.glassesBatterySaver,
+               state == .idle || state == .standby { goIdle() }
             if config.memoryEnabled != oldValue.memoryEnabled { syncMemory() }
         }
     }
@@ -142,6 +143,11 @@ final class SessionViewModel: ObservableObject {
         speechManager.setPauseThreshold(config.speechPauseThreshold)
         speechManager.configureElevenLabs(apiKey: config.elevenLabsAPIKey, voiceId: config.elevenLabsVoiceId)
         speechManager.wakeWordEnabled = config.wakeWordEnabled
+        speechManager.batterySaver = config.glassesBatterySaver
+        // Before the first recording: start directly on the right microphone
+        if speechManager.listenMode == nil, state == .disconnected {
+            AudioSessionManager.shared.profile = config.glassesBatterySaver ? .phoneMic : .glassesMic
+        }
         phoneActions.memory = config.memoryEnabled ? memory : nil
         cameraManager.configure(frameInterval: config.videoFrameInterval, jpegQuality: config.videoJPEGQuality)
         rayBanManager.configure(frameInterval: config.videoFrameInterval, jpegQuality: config.videoJPEGQuality)
@@ -529,6 +535,22 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
+    /// Tapped on the glasses: listen with the glasses' microphone – the iPhone may be in a pocket
+    private func listenOnGlasses() {
+        state = .listening
+        Task {
+            do {
+                guard try await speechManager.startListeningOnGlasses(noSpeechTimeout: gestureListenTimeout) else { return }
+                Chime.shared.play() // switching takes a moment – this says "go ahead"
+                state = .listening
+                errorMessage = nil
+            } catch {
+                errorMessage = error.localizedDescription
+                goIdle()
+            }
+        }
+    }
+
     // MARK: - Glasses gestures
 
     /// Like Meta AI: double tap → listen immediately (no wake word, even in the middle of an answer),
@@ -542,7 +564,7 @@ final class SessionViewModel: ObservableObject {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         switch gesture {
         case .listen:
-            startListening(noSpeechTimeout: gestureListenTimeout)
+            listenOnGlasses()
         case .photo:
             speechManager.stopSpeaking()
             rayBanManager.prepareCapture() // Wake the camera before the question goes out
@@ -627,34 +649,18 @@ final class SessionViewModel: ObservableObject {
         return photo
     }
 
-    /// Take a fresh photo and remember it as "the photo from just now". Glasses first – if they can't right now,
-    /// the iPhone camera steps in (if the app is open).
+    /// Take a fresh photo with the selected camera and remember it as "the photo from just now".
     private func takePhoto() async -> Data? {
-        var captured = await activeSource.capturePhoto()
-        if captured == nil, activeFrameSource == .rayBan, let fallback = await iPhoneFallbackPhoto() {
-            notice = "Glasses not ready – photo with the iPhone camera"
-            captured = fallback
-        }
-        guard let photo = captured else { return nil }
-        lastPhoto = (photo, Date())
-        transcript.append(TranscriptMessage(role: .system, text: "📸 Photo sent to Claude"))
-        return photo
-    }
-
-    /// Fallback photo with the iPhone camera (only when the app is in the foreground – otherwise iOS blocks the camera)
-    private func iPhoneFallbackPhoto() async -> Data? {
-        guard UIApplication.shared.applicationState == .active else { return nil }
-        let wasRunning = cameraManager.isRunning
-        if !wasRunning {
-            guard (try? cameraManager.start()) != nil else { return nil }
-            // Let the camera start up and expose briefly (max. 2 s)
-            for _ in 0..<20 where !cameraManager.isRunning {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+        guard let photo = await activeSource.capturePhoto() else {
+            // Never swap in an iPhone photo silently – say why the glasses could not take one
+            if activeFrameSource == .rayBan {
+                transcript.append(TranscriptMessage(role: .system,
+                                                    text: "👓 Glasses camera failed: \(rayBanManager.connectionStatus.label)"))
             }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            return nil
         }
-        let photo = await cameraManager.capturePhoto()
-        if !wasRunning { cameraManager.stop() }
+        lastPhoto = (photo, Date())
+        transcript.append(TranscriptMessage(role: .system, text: activeFrameSource == .rayBan ? "📸 Glasses photo sent to Claude" : "📸 iPhone photo sent to Claude"))
         return photo
     }
 
