@@ -283,6 +283,12 @@ struct SettingsView: View {
             if let hint = rayBanManager.updateHint {
                 Label(hint, systemImage: "arrow.down.circle").font(.caption).foregroundStyle(Color.hudWarn)
             }
+            Toggle("Save glasses battery", isOn: $viewModel.config.glassesBatterySaver)
+            if viewModel.config.glassesBatterySaver {
+                Text("\"Hey Claude\" is heard by the iPhone, so keep it within earshot. Answers still play on the glasses. With gestures on, double-tap the glasses to talk through their microphone.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Toggle("Gestures (experimental)", isOn: $viewModel.config.glassesGestures)
             if viewModel.config.glassesGestures, rayBanManager.isRegistered {
                 LabeledContent("Gestures", value: rayBanManager.gesturesActive ? "active" : "not active")
