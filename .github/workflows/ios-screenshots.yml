@@ -18,7 +18,7 @@ concurrency:
 jobs:
   screenshots:
     name: Simulator screenshots
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,6 +69,13 @@ jobs:
           NAME=1-gespraech shoot
           NAME=2-anruf-rueckfrage shoot -demoConfirm
           NAME=3-einstellungen shoot -demoSettings
+          NAME=4-start-dark shoot -demoEmpty
+          xcrun simctl ui "$UDID" appearance light
+          NAME=5-start-light shoot -demoEmpty
+          NAME=6-conversation-light shoot
+          NAME=7-settings-light shoot -demoSettings
+          xcrun simctl ui "$UDID" content_size accessibility-large
+          NAME=8-large-text shoot
           ls -la screenshots
 
       - name: Crash reports
