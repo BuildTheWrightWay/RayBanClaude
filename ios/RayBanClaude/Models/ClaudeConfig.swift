@@ -53,6 +53,9 @@ struct ClaudeConfig: Codable, Equatable {
     /// Glasses gestures: double tap = listen, capture button = "What do you see?" (keeps the session open).
     /// Off by default – experimental until tested on real glasses.
     var glassesGestures: Bool = false
+    /// Wait for "Hey Claude" with the iPhone's microphone instead of keeping a call-style (HFP) link to the
+    /// glasses open all the time. The glasses' microphone is only used after a double tap on the glasses.
+    var glassesBatterySaver: Bool = true
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -80,7 +83,7 @@ struct ClaudeConfig: Codable, Equatable {
         case gatewayHost, remoteHost, gatewayPort, connectionMode, videoFrameInterval, videoJPEGQuality
         case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
-        case glassesGestures
+        case glassesGestures, glassesBatterySaver
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -172,5 +175,6 @@ extension ClaudeConfig {
         listenWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .listenWhenLocked) ?? defaults.listenWhenLocked
         keepScreenOn = try c.decodeIfPresent(Bool.self, forKey: .keepScreenOn) ?? defaults.keepScreenOn
         glassesGestures = try c.decodeIfPresent(Bool.self, forKey: .glassesGestures) ?? defaults.glassesGestures
+        glassesBatterySaver = try c.decodeIfPresent(Bool.self, forKey: .glassesBatterySaver) ?? defaults.glassesBatterySaver
     }
 }
