@@ -17,7 +17,7 @@
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>de</string>
+	<string>en</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>LSRequiresIPhoneOS</key>
@@ -42,8 +42,9 @@
 	<string>RayBan Claude connects to your PC on the local Wi-Fi and to your Ray-Ban Meta.</string>
 	<key>NSBonjourServices</key>
 	<array>
+		<!-- No _bonjour._tcp: it makes Meta's SDK stream over the glasses' Wi-Fi, which needs the paid-only
+		     Hotspot capability. Without it the SDK uses Bluetooth Classic, which works with a free Apple ID. -->
 		<string>_http._tcp</string>
-		<string>_bonjour._tcp</string>
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>RayBan Claude uses Bluetooth to connect to the Ray-Ban Meta (camera, microphone, speaker).</string>
