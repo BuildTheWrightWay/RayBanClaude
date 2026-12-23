@@ -151,6 +151,10 @@ final class SpeechManager: NSObject, ObservableObject {
     private var commandTimeout: TimeInterval?
     private var commandRestarts = 0
     private var switchTask = UIBackgroundTaskIdentifier.invalid
+    /// PC unreachable: recording goes on without recognition, only so that iOS doesn't suspend the app
+    /// with the iPhone locked – otherwise it could not reconnect by itself
+    private var recordsWhileOffline = false
+    private let announcer = AVSpeechSynthesizer()
 
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -390,6 +394,7 @@ final class SpeechManager: NSObject, ObservableObject {
         viaWakeWord = false
         transcribedText = ""
         listenMode = mode
+        recordsWhileOffline = false
         commandTimeout = noSpeechTimeout
         if mode == .standby { commandRestarts = 0 }
 
@@ -466,9 +471,40 @@ final class SpeechManager: NSObject, ObservableObject {
         replaceEngine()
         AudioSessionManager.shared.profile = restingProfile
         inConversation = false
+        recordsWhileOffline = false
         endSwitchTask()
         // Also hang up the "call" to the glasses, otherwise it can stay open without anyone listening
         if batterySaver, !isSpeaking { AudioSessionManager.shared.deactivate() }
+    }
+
+    func keepRecordingWhileOffline() {
+        stopListening()
+        inConversation = false
+        recordsWhileOffline = true
+        let target = restingProfile
+        Task { [weak self] in
+            guard let self else { return }
+            if AudioSessionManager.shared.profile != target {
+                guard await self.switchMicrophone(to: target) else { return }
+            }
+            guard self.recordsWhileOffline, self.listenMode == nil else { return }
+            try? self.ensureEngineRunning()
+            self.endSwitchTask()
+        }
+    }
+
+    /// Nobody is talking right now: a sound cue would not get in the way. Only while recording runs anyway –
+    /// then the audio route is already set up and a cue never opens the link to the glasses.
+    var isFreeForCue: Bool {
+        audioEngine.isRunning && !isSpeaking && !announcer.isSpeaking && listenMode != .command
+    }
+
+    /// Short spoken notice; gives way immediately to a reply or a question
+    func announce(_ text: String) {
+        guard isFreeForCue else { return }
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = Self.bestVoice(for: languageCode)
+        announcer.speak(utterance)
     }
 
     private func stopEngine() {
@@ -497,7 +533,8 @@ final class SpeechManager: NSObject, ObservableObject {
             } else {
                 handleRecognitionEnd()
             }
-        case nil: break
+        case nil:
+            if recordsWhileOffline { keepRecordingWhileOffline() }
         }
     }
 
@@ -512,6 +549,7 @@ final class SpeechManager: NSObject, ObservableObject {
             standbyRefreshTimer?.invalidate()
             standbyRefreshTimer = nil
             commandTimeout = wakeCommandTimeout
+            announcer.stopSpeaking(at: .immediate)
             onWakeWord?()
             transcribedText = command
             if questionsOnGlasses, batterySaver, !isOnGlassesMic, AudioSessionManager.shared.areGlassesReachable {
@@ -651,6 +689,7 @@ final class SpeechManager: NSObject, ObservableObject {
     }
 
     func stopSpeaking() {
+        announcer.stopSpeaking(at: .immediate)
         AudioDataPlayer.shared.stop()
         if appleSynthesizer.isSpeaking { appleSynthesizer.stopSpeaking(at: .immediate) }
         isSpeaking = false
