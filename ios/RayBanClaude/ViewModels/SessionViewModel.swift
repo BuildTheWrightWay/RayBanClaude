@@ -144,6 +144,7 @@ final class SessionViewModel: ObservableObject {
         speechManager.configureElevenLabs(apiKey: config.elevenLabsAPIKey, voiceId: config.elevenLabsVoiceId)
         speechManager.wakeWordEnabled = config.wakeWordEnabled
         speechManager.batterySaver = config.glassesBatterySaver
+        speechManager.questionsOnGlasses = config.questionsOnGlasses
         // Before the first recording: start directly on the right microphone
         if speechManager.listenMode == nil, state == .disconnected {
             AudioSessionManager.shared.profile = config.glassesBatterySaver ? .phoneMic : .glassesMic
@@ -346,8 +347,11 @@ final class SessionViewModel: ObservableObject {
     /// Back to the resting state – with the wake word, the app listens for "Hey Claude" again.
     func goIdle() {
         guard !speechManager.isSpeaking else { return }
+        if !isProcessing { speechManager.inConversation = false } // over → back to the iPhone's microphone
         if canTalk && config.wakeWordEnabled {
             speechManager.enterStandby()
+        } else if isProcessing, speechManager.inConversation {
+            speechManager.stopListening() // keep the glasses' microphone for the follow-up
         } else {
             speechManager.releaseMicrophone() // without the wake word nobody needs the microphone
         }
@@ -778,6 +782,14 @@ final class SessionViewModel: ObservableObject {
         watchdog = nil
         isProcessing = false
         if state == .thinking { state = restingState }
+        // Ended without an answer (error, timeout)? Then nothing else would hang up the link to the glasses.
+        if speechManager.inConversation {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !self.isProcessing, self.state == .standby || self.state == .idle else { return }
+                self.goIdle()
+            }
+        }
     }
 
     /// The app used to get stuck on "Thinking" forever without a reply.
