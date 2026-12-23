@@ -94,13 +94,24 @@ final class AudioSessionManager {
 
     /// Ray-Ban Meta / Oakley Meta is recognized by the Bluetooth device name
     static func isMetaGlasses(_ port: AVAudioSessionPortDescription) -> Bool {
-        guard isBluetooth(port) else { return false }
+        isBluetooth(port) && hasGlassesName(port)
+    }
+
+    private static func hasGlassesName(_ port: AVAudioSessionPortDescription) -> Bool {
         let name = port.portName.lowercased()
         return ["ray-ban", "rayban", "ray ban", "meta", "oakley"].contains { name.contains($0) }
     }
 
     var isBluetoothInputActive: Bool {
         AVAudioSession.sharedInstance().currentRoute.inputs.contains(where: Self.isBluetooth)
+    }
+
+    /// The glasses are connected as a speaker (A2DP). While the iPhone's microphone is in use, iOS does not
+    /// list their microphone, so this is how to tell that they can be switched to.
+    var areGlassesReachable: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            $0.portType == .bluetoothA2DP && Self.hasGlassesName($0)
+        }
     }
 
     /// For display: what are the microphone and voice currently routed through?

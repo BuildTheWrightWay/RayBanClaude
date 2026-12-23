@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Speech
 import AVFoundation
 
@@ -137,6 +138,19 @@ final class SpeechManager: NSObject, ObservableObject {
     private var restingProfile: AudioSessionManager.Profile { batterySaver ? .phoneMic : .glassesMic }
     /// Give iOS this long to move the microphone between iPhone and glasses
     private let micSwitchTimeout: TimeInterval = 3
+    /// After "Hey Claude" on the iPhone, record the question with the glasses' microphone
+    var questionsOnGlasses = false
+    /// Question, answer and follow-ups are still going on: stay on the glasses' microphone until it's over.
+    /// Fewer switches – and none while the camera is working.
+    var inConversation = false
+    var isOnGlassesMic: Bool { AudioSessionManager.shared.profile == .glassesMic }
+    /// Question spoken in one breath with "Hey Claude"? Then it stays on the iPhone instead of being cut off
+    private let sameBreathDelay: TimeInterval = 0.7
+    private let firstAudioTimeout: TimeInterval = 1
+    private var handoverTimer: Timer?
+    private var commandTimeout: TimeInterval?
+    private var commandRestarts = 0
+    private var switchTask = UIBackgroundTaskIdentifier.invalid
 
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -197,6 +211,7 @@ final class SpeechManager: NSObject, ObservableObject {
     /// existing one keeps the old microphone's format. Returns false if something else took over meanwhile.
     private func switchMicrophone(to profile: AudioSessionManager.Profile) async -> Bool {
         stopListening()
+        beginSwitchTask()
         let session = generation
         let audio = AudioSessionManager.shared
         var settling = audio.isBluetoothInputActive != (profile == .glassesMic)
@@ -222,11 +237,81 @@ final class SpeechManager: NSObject, ObservableObject {
         observeEngine()
     }
 
+    /// While the microphone is being moved nothing records for a moment. With the iPhone locked, iOS could
+    /// suspend the app right then – this asks for time until recording runs again.
+    private func beginSwitchTask() {
+        guard switchTask == .invalid else { return }
+        switchTask = UIApplication.shared.beginBackgroundTask(withName: "microphone") { [weak self] in
+            MainActor.assumeIsolated { self?.endSwitchTask() }
+        }
+    }
+
+    private func endSwitchTask() {
+        guard switchTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(switchTask)
+        switchTask = .invalid
+    }
+
+    /// "Hey Claude" was heard by the iPhone: move to the glasses' microphone and chime once it really records.
+    /// If the glasses don't deliver, the question is recorded with the iPhone – with the same chime.
+    private func handOverToGlasses() async {
+        guard await switchMicrophone(to: .glassesMic) else { return }
+        if AudioSessionManager.shared.isBluetoothInputActive {
+            switch await recordCommand() {
+            case .recording:
+                inConversation = true
+                Chime.shared.play()
+                return
+            case .superseded: return
+            case .failed: break
+            }
+        }
+        print("[Speech] Glasses microphone not ready – staying on the iPhone")
+        guard await switchMicrophone(to: .phoneMic) else { return }
+        switch await recordCommand() {
+        case .recording: Chime.shared.play()
+        case .superseded: break
+        case .failed:
+            stopListening()
+            onListeningStopped?(nil) // → back to waiting for "Hey Claude", which keeps retrying
+        }
+    }
+
+    private enum RecordingStart { case recording, failed, superseded }
+
+    /// Start recording a question and wait until sound really arrives
+    private func recordCommand() async -> RecordingStart {
+        for attempt in 0..<3 {
+            do {
+                try startListening(mode: .command, noSpeechTimeout: wakeCommandTimeout)
+            } catch {
+                print("[Speech] Recording attempt \(attempt + 1) failed: \(error)")
+                stopListening()
+                stopEngine()
+                replaceEngine()
+                let session = generation
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard generation == session else { return .superseded }
+                continue
+            }
+            // A changed Bluetooth format restarts the recording by itself, so `generation` may move on here
+            sink.expectAudio()
+            let deadline = Date().addingTimeInterval(firstAudioTimeout)
+            while !sink.hasAudio, Date() < deadline {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard listenMode == .command else { return .superseded }
+            }
+            return sink.hasAudio ? .recording : .failed
+        }
+        return .failed
+    }
+
     /// Record a question with the glasses' microphone (after a tap on the glasses)
     func startListeningOnGlasses(noSpeechTimeout: TimeInterval) async throws -> Bool {
         if isSpeaking { stopSpeaking() }
         guard await switchMicrophone(to: .glassesMic) else { return false }
         try startListening(mode: .command, noSpeechTimeout: noSpeechTimeout)
+        inConversation = isOnGlassesMic
         return true
     }
 
@@ -263,7 +348,7 @@ final class SpeechManager: NSObject, ObservableObject {
             stopListening()
             return
         }
-        if AudioSessionManager.shared.profile != restingProfile {
+        if AudioSessionManager.shared.profile != restingProfile, !(inConversation && isOnGlassesMic) {
             let target = restingProfile
             Task { [weak self] in
                 guard let self, await self.switchMicrophone(to: target), !self.isSpeaking else { return }
@@ -287,6 +372,7 @@ final class SpeechManager: NSObject, ObservableObject {
             throw SpeechError.recognizerUnavailable(languageCode)
         }
         try ensureEngineRunning()
+        endSwitchTask()
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -304,6 +390,8 @@ final class SpeechManager: NSObject, ObservableObject {
         viaWakeWord = false
         transcribedText = ""
         listenMode = mode
+        commandTimeout = noSpeechTimeout
+        if mode == .standby { commandRestarts = 0 }
 
         if mode == .standby {
             let interval = request.requiresOnDeviceRecognition ? onDeviceStandbyRefreshInterval : standbyRefreshInterval
@@ -333,6 +421,8 @@ final class SpeechManager: NSObject, ObservableObject {
         generation += 1 // discard in-flight callbacks
         silenceTimer?.invalidate()
         silenceTimer = nil
+        handoverTimer?.invalidate()
+        handoverTimer = nil
         noSpeechTimer?.invalidate()
         noSpeechTimer = nil
         standbyRefreshTimer?.invalidate()
@@ -375,6 +465,8 @@ final class SpeechManager: NSObject, ObservableObject {
         stopEngine()
         replaceEngine()
         AudioSessionManager.shared.profile = restingProfile
+        inConversation = false
+        endSwitchTask()
         // Also hang up the "call" to the glasses, otherwise it can stay open without anyone listening
         if batterySaver, !isSpeaking { AudioSessionManager.shared.deactivate() }
     }
@@ -397,7 +489,14 @@ final class SpeechManager: NSObject, ObservableObject {
         if audioEngine.isRunning { audioEngine.stop() }
         switch mode {
         case .standby: enterStandby()
-        case .command: handleRecognitionEnd()
+        case .command:
+            // Bluetooth settles its format shortly after switching: nothing said yet → just start again
+            if transcribedText.isEmpty, commandRestarts < 2 {
+                commandRestarts += 1
+                do { try startListening(mode: .command, noSpeechTimeout: commandTimeout) } catch { handleRecognitionEnd() }
+            } else {
+                handleRecognitionEnd()
+            }
         case nil: break
         }
     }
@@ -412,9 +511,14 @@ final class SpeechManager: NSObject, ObservableObject {
             viaWakeWord = true
             standbyRefreshTimer?.invalidate()
             standbyRefreshTimer = nil
-            Chime.shared.play()
+            commandTimeout = wakeCommandTimeout
             onWakeWord?()
             transcribedText = command
+            if questionsOnGlasses, batterySaver, !isOnGlassesMic, AudioSessionManager.shared.areGlassesReachable {
+                if command.isEmpty { scheduleHandover() } else { resetSilenceTimer() }
+                return
+            }
+            Chime.shared.play()
             if command.isEmpty {
                 startNoSpeechTimer(wakeCommandTimeout, session: generation)
             } else {
@@ -429,6 +533,18 @@ final class SpeechManager: NSObject, ObservableObject {
             if isFinal { handlePause() }
         case nil:
             break
+        }
+    }
+
+    /// Only "Hey Claude" so far: wait a moment for more words, then move to the glasses' microphone
+    private func scheduleHandover() {
+        let session = generation
+        handoverTimer?.invalidate()
+        handoverTimer = Timer.scheduledTimer(withTimeInterval: sameBreathDelay, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.generation == session, self.listenMode == .command, self.transcribedText.isEmpty else { return }
+                await self.handOverToGlasses()
+            }
         }
     }
 
@@ -574,6 +690,20 @@ extension SpeechManager: AVSpeechSynthesizerDelegate {
 final class RecognitionSink: @unchecked Sendable {
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var audioArrived = false
+
+    /// From now on `hasAudio` tells whether the microphone delivers anything
+    func expectAudio() {
+        lock.lock()
+        audioArrived = false
+        lock.unlock()
+    }
+
+    var hasAudio: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return audioArrived
+    }
 
     func set(_ request: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock()
@@ -584,6 +714,7 @@ final class RecognitionSink: @unchecked Sendable {
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         let current = request
+        audioArrived = true
         lock.unlock()
         current?.append(buffer)
     }
