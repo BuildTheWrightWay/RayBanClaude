@@ -12,6 +12,17 @@ final class AudioSessionManager {
 
     private let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
 
+    /// Which microphone the app listens with
+    enum Profile {
+        /// Glasses microphone: needs Bluetooth HFP, i.e. an open "phone call" that drains the glasses
+        case glassesMic
+        /// iPhone microphone; replies still play on the glasses over A2DP (no call, better sound)
+        case phoneMic
+    }
+
+    /// Takes effect with the next `configureForVoiceChat()`
+    var profile: Profile = .glassesMic
+
     private init() {
         setupNotifications()
     }
@@ -19,6 +30,17 @@ final class AudioSessionManager {
     /// Voice chat with Bluetooth microphone (glasses). Idempotent: changes nothing if already suitable.
     func configureForVoiceChat() throws {
         let session = AVAudioSession.sharedInstance()
+        if profile == .phoneMic {
+            // Not `.voiceChat`: that mode switches Bluetooth HFP on by itself
+            let phoneOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothA2DP]
+            if session.category != .playAndRecord || session.mode != .default
+                || !session.categoryOptions.contains(.allowBluetoothA2DP) || session.categoryOptions.contains(.allowBluetoothHFP) {
+                try session.setCategory(.playAndRecord, mode: .default, options: phoneOptions)
+            }
+            try session.setActive(true)
+            routeToPhoneMic()
+            return
+        }
         let alreadyConfigured = session.category == .playAndRecord
             && session.mode == .voiceChat
             && session.categoryOptions.isSuperset(of: options)
@@ -50,6 +72,13 @@ final class AudioSessionManager {
         print("[Audio] No glasses and no Bluetooth microphone – using the iPhone")
     }
 
+    private func routeToPhoneMic() {
+        let session = AVAudioSession.sharedInstance()
+        guard session.currentRoute.inputs.first?.portType != .builtInMic,
+              let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else { return }
+        setPreferred(mic, in: session)
+    }
+
     private func setPreferred(_ input: AVAudioSessionPortDescription, in session: AVAudioSession) {
         do {
             try session.setPreferredInput(input)
@@ -79,7 +108,11 @@ final class AudioSessionManager {
         let route = AVAudioSession.sharedInstance().currentRoute
         guard let input = route.inputs.first else { return "–" }
         if Self.isMetaGlasses(input) { return "Glasses (\(input.portName))" }
-        return Self.isBluetooth(input) ? input.portName : "iPhone"
+        if Self.isBluetooth(input) { return input.portName }
+        if let speaker = route.outputs.first(where: { $0.portType == .bluetoothA2DP }) {
+            return "iPhone mic, voice on \(speaker.portName)"
+        }
+        return "iPhone"
     }
 
     func deactivate() {
@@ -102,7 +135,7 @@ final class AudioSessionManager {
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
         // Glasses (back) or route changed externally → take the glasses back
         if reason == .newDeviceAvailable || reason == .override || reason == .routeConfigurationChange {
-            routeToBluetoothMicIfAvailable()
+            if profile == .phoneMic { routeToPhoneMic() } else { routeToBluetoothMicIfAvailable() }
         }
     }
 

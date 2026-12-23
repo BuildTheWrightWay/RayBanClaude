@@ -132,13 +132,19 @@ final class SpeechManager: NSObject, ObservableObject {
 
     /// Wake word active? Then it returns to standby after every command.
     var wakeWordEnabled = false
+    /// Wait for the wake word with the iPhone's microphone (the glasses' microphone only after a tap)
+    var batterySaver = false
+    private var restingProfile: AudioSessionManager.Profile { batterySaver ? .phoneMic : .glassesMic }
+    /// Give iOS this long to move the microphone between iPhone and glasses
+    private let micSwitchTimeout: TimeInterval = 3
 
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     /// Recording runs continuously (also with the iPhone locked) – only the recognition switches.
     /// It used to be stopped after every sentence; in the background iOS then won't let it restart.
-    private let audioEngine = AVAudioEngine()
+    private var audioEngine = AVAudioEngine()
+    private var engineObserver: NSObjectProtocol?
     private let sink = RecognitionSink()
     private var tapInstalled = false
     private var languageCode: String = ClaudeConfig.defaultLanguage
@@ -171,9 +177,57 @@ final class SpeechManager: NSObject, ObservableObject {
         appleSynthesizer.delegate = self
         setLanguage(languageCode)
         // Glasses connected/disconnected, phone call, etc.: the input format changes, the recording must be set up again
-        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.engineConfigurationChanged() }
+        observeEngine()
+    }
+
+    private func observeEngine() {
+        if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
+        let engine = audioEngine
+        engineObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.audioEngine === engine else { return } // from an engine already replaced
+                self.engineConfigurationChanged()
+            }
         }
+    }
+
+    // MARK: Microphone: iPhone or glasses
+
+    /// Move listening to the other microphone. Recording is stopped first and gets a fresh engine, because an
+    /// existing one keeps the old microphone's format. Returns false if something else took over meanwhile.
+    private func switchMicrophone(to profile: AudioSessionManager.Profile) async -> Bool {
+        stopListening()
+        let session = generation
+        let audio = AudioSessionManager.shared
+        var settling = audio.isBluetoothInputActive != (profile == .glassesMic)
+        if audio.profile != profile {
+            settling = true
+            stopEngine()
+            replaceEngine()
+            audio.profile = profile
+            try? audio.configureForVoiceChat()
+        }
+        guard settling else { return true }
+        let deadline = Date().addingTimeInterval(micSwitchTimeout)
+        while audio.isBluetoothInputActive != (profile == .glassesMic), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard generation == session else { return false }
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        return generation == session
+    }
+
+    private func replaceEngine() {
+        audioEngine = AVAudioEngine()
+        observeEngine()
+    }
+
+    /// Record a question with the glasses' microphone (after a tap on the glasses)
+    func startListeningOnGlasses(noSpeechTimeout: TimeInterval) async throws -> Bool {
+        if isSpeaking { stopSpeaking() }
+        guard await switchMicrophone(to: .glassesMic) else { return false }
+        try startListening(mode: .command, noSpeechTimeout: noSpeechTimeout)
+        return true
     }
 
     // MARK: Settings
@@ -207,6 +261,14 @@ final class SpeechManager: NSObject, ObservableObject {
     func enterStandby() {
         guard wakeWordEnabled, !isSpeaking else {
             stopListening()
+            return
+        }
+        if AudioSessionManager.shared.profile != restingProfile {
+            let target = restingProfile
+            Task { [weak self] in
+                guard let self, await self.switchMicrophone(to: target), !self.isSpeaking else { return }
+                self.enterStandby()
+            }
             return
         }
         do {
@@ -310,6 +372,14 @@ final class SpeechManager: NSObject, ObservableObject {
     /// Release the microphone completely (no wake word, app disconnected) – the orange dot disappears too
     func releaseMicrophone() {
         stopListening()
+        stopEngine()
+        replaceEngine()
+        AudioSessionManager.shared.profile = restingProfile
+        // Also hang up the "call" to the glasses, otherwise it can stay open without anyone listening
+        if batterySaver, !isSpeaking { AudioSessionManager.shared.deactivate() }
+    }
+
+    private func stopEngine() {
         if audioEngine.isRunning { audioEngine.stop() }
         if tapInstalled {
             audioEngine.inputNode.removeTap(onBus: 0)

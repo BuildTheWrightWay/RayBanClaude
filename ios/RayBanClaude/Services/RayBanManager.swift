@@ -106,9 +106,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Gestures not available for this app/glasses – stop trying
     private var inputsBlocked = false
 
-    /// For photos only: according to Meta, `hvc1` also delivers with the iPhone locked (background) – `raw` only in the foreground.
+    /// `raw` at medium/15 fps is the combination tested over Bluetooth Classic on Ray-Ban Meta Gen 2 (free Apple ID).
     /// Medium resolution spares Bluetooth and battery; the photos themselves still arrive at 1440×1080.
-    private let streamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 15)
+    private let streamConfig = StreamConfiguration(videoCodec: .raw, resolution: .medium, frameRate: 15)
     /// As in Meta's BirdSpotter example: touchpad and both buttons. The capture button alone
     /// reported “active” there but delivered nothing. “Back” belongs to the app – otherwise it ends the session.
     private let inputsConfig = InputsConfiguration(sources: [.captouch, .captureButton, .actionButton], consumeBack: true)
@@ -119,9 +119,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private let hfpSettleDelay: UInt64 = 2_000_000_000       // 2 s according to the Meta docs
     private let photoTimeout: UInt64 = 12_000_000_000         // 12 s
     /// How long the camera stays on after a photo (for quick follow-up questions), then it switches off
-    private let cameraKeepAlive: UInt64 = 15_000_000_000      // 15 s
+    private let cameraKeepAlive: UInt64 = 6_000_000_000       // 6 s – the camera is the biggest battery drain
     /// Wait at most this long for a running stream
-    private let streamReadyTimeout: TimeInterval = 15
+    private let streamReadyTimeout: TimeInterval = 35
     /// Camera restart on the running session – then fall back: rebuild the session
     private let cameraRestartTimeout: TimeInterval = 8
     /// Let the exposure settle briefly after the camera starts
@@ -381,6 +381,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             await register()
             return false
         }
+        // Right after launch the SDK does not know the glasses yet and the permission check fails with
+        // "no device" – give them time to link up first.
+        await waitForLinkedGlasses()
         do {
             if try await wearables.checkPermissionStatus(.camera) != .granted {
                 guard try await wearables.requestPermission(.camera) == .granted else {
@@ -393,6 +396,18 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             return false
         }
         return true
+    }
+
+    /// Wait (briefly) until at least one pair of glasses is connected to the SDK
+    private func waitForLinkedGlasses() async {
+        let deadline = Date().addingTimeInterval(deviceArrivalTimeout)
+        while Date() < deadline, !Task.isCancelled {
+            let linked = Wearables.shared.devices
+                .compactMap { Wearables.shared.deviceForIdentifier($0) }
+                .contains { $0.linkState == .connected }
+            if linked { return }
+            try? await Task.sleep(nanoseconds: pollInterval)
+        }
     }
 
     /// Get the started session – builds it if needed. Concurrent callers (photo and gestures)
@@ -526,8 +541,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         subscribe(to: cam)
 
         // 4. Set up audio over the glasses (HFP) BEFORE starting the stream and let it settle briefly the first time
-        try? AudioSessionManager.shared.configureForVoiceChat()
-        if !audioSettled {
+        // With the iPhone's microphone there is no HFP link to set up – don't open one just for a photo
+        let usesGlassesMic = AudioSessionManager.shared.profile == .glassesMic
+        if usesGlassesMic { try? AudioSessionManager.shared.configureForVoiceChat() }
+        if usesGlassesMic, !audioSettled {
             try? await Task.sleep(nanoseconds: hfpSettleDelay)
             audioSettled = true
         }
