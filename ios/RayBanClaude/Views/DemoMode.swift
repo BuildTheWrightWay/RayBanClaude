@@ -7,6 +7,8 @@ enum DemoMode {
 
     static var isActive: Bool { arguments.contains("-demo") }
     static var showSettings: Bool { isActive && arguments.contains("-demoSettings") }
+    /// Start screen without a conversation
+    static var showEmpty: Bool { isActive && arguments.contains("-demoEmpty") }
     static var showConfirmation: Bool { isActive && arguments.contains("-demoConfirm") }
 }
 
@@ -14,8 +16,7 @@ enum DemoMode {
 struct DemoSceneView: View {
     var body: some View {
         ZStack {
-            RadialGradient(colors: [Color.hudViewfinder, Color.hudBackground], center: .init(x: 0.5, y: 0.35),
-                           startRadius: 20, endRadius: 520)
+            Color(white: 0.25)
             VStack(alignment: .leading, spacing: 5) {
                 Text("THERMAVIA").font(.system(size: 26, weight: .heavy, design: .rounded)).tracking(2)
                 Text("CondensPro 24 · Gas condensing").font(.system(size: 13, weight: .medium, design: .monospaced))
@@ -38,7 +39,7 @@ struct DemoSceneView: View {
                                        endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 8))
             .shadow(color: .black.opacity(0.6), radius: 18, y: 10)
             .rotationEffect(.degrees(-3))
-            .offset(y: -190)
+            .scaleEffect(0.8)
         }
     }
 

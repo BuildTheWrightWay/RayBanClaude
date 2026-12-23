@@ -7,24 +7,21 @@ struct TranscriptView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: 8) {
+                LazyVStack(spacing: 14) {
                     ForEach(messages) { message in
                         MessageBubble(message: message, fileRequest: fileRequest).id(message.id)
                     }
                 }
                 .padding(.vertical, 12)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, AppMetrics.screenPadding)
             }
+            .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
             .onChange(of: messages.last?.id) { _, lastId in
                 guard let lastId else { return }
                 withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo(lastId, anchor: .bottom) }
             }
         }
-        .background(Color.hudBackground.opacity(0.6))
-        .clipShape(RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous)
-            .strokeBorder(Color.hudLine, lineWidth: HUDMetrics.hairline))
-        .overlay(HUDCorners(length: 12).stroke(Color.hudCyan.opacity(0.75), lineWidth: 1.5))
     }
 }
 
@@ -36,8 +33,9 @@ struct MessageBubble: View {
         switch message.role {
         case .system:
             Text(message.text)
-                .font(.hudMono(11))
-                .foregroundStyle(Color.hudMuted)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 2)
         case .user, .assistant:
@@ -47,59 +45,39 @@ struct MessageBubble: View {
 
     private var isUser: Bool { message.role == .user }
 
-    /// You in gold, Claude in cyan
-    private var roleColor: Color { isUser ? .hudGold : .hudCyan }
-
+    /// Your words in a bubble on the right, Claude's answer as plain text on the left
     private var bubble: some View {
-        let shape = RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous)
-        return HStack(alignment: .bottom, spacing: 6) {
-            if isUser { Spacer(minLength: 60) }
-            VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    Text(isUser ? "You" : "Claude")
-                        .font(.hudMono(10, weight: .semibold))
-                        .tracking(1.2)
-                        .foregroundStyle(roleColor)
-                        .textCase(.uppercase)
-                    if isUser && !message.delivered {
-                        Image(systemName: "clock").font(.system(size: 8)).foregroundStyle(Color.hudMuted)
-                            .accessibilityLabel("sending")
-                    }
-                }
+        HStack(spacing: 0) {
+            if isUser { Spacer(minLength: 48) }
+            VStack(alignment: .leading, spacing: 8) {
                 Text(message.text)
-                    .font(.system(size: 14))
-                    .foregroundStyle(Color.hudInk)
-                    .multilineTextAlignment(isUser ? .trailing : .leading)
+                    .font(.body)
+                    .foregroundStyle(isUser ? Color.white : Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
-
                 ForEach(message.attachments) { attachment in
                     AttachmentView(attachment: attachment, request: fileRequest(attachment.path))
                 }
-
                 if !message.toolCalls.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "wrench.and.screwdriver").font(.system(size: 8))
-                        Text(message.toolCalls.prefix(2).joined(separator: ", ")).font(.hudMono(9))
-                        if message.toolCalls.count > 2 {
-                            Text("+\(message.toolCalls.count - 2)").font(.hudMono(9)).foregroundStyle(Color.hudMuted)
-                        }
-                    }
-                    .foregroundStyle(Color.hudCyan.opacity(0.75))
+                    Label(message.toolCalls.prefix(2).joined(separator: ", ")
+                          + (message.toolCalls.count > 2 ? " +\(message.toolCalls.count - 2)" : ""),
+                          systemImage: "wrench.and.screwdriver")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(roleColor.opacity(isUser ? 0.1 : 0.07), in: shape)
-            // Glowing edge on the speaker's own side: Claude on the left, you on the right
-            .overlay(alignment: isUser ? .trailing : .leading) {
-                Rectangle().fill(roleColor).frame(width: 2).shadow(color: roleColor, radius: 3)
+            .padding(.horizontal, isUser ? 16 : 0)
+            .padding(.vertical, isUser ? 11 : 0)
+            .background {
+                if isUser {
+                    RoundedRectangle(cornerRadius: AppMetrics.cardRadius, style: .continuous).fill(Color.appAccent)
+                }
             }
-            .overlay(shape.strokeBorder(roleColor.opacity(isUser ? 0.35 : 0.25), lineWidth: HUDMetrics.hairline))
-            .clipShape(shape)
-            if !isUser { Spacer(minLength: 60) }
+            .opacity(isUser && !message.delivered ? 0.6 : 1)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(isUser ? "You" : "Claude"): \(message.text)\(isUser && !message.delivered ? ", sending" : "")")
+            if !isUser { Spacer(minLength: 24) }
         }
-        .padding(.horizontal, 8)
     }
 }
 
@@ -115,13 +93,12 @@ struct AttachmentView: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
-                    .frame(maxWidth: 200, maxHeight: 200)
-                    .clipShape(RoundedRectangle(cornerRadius: HUDMetrics.radius))
-                    .overlay(RoundedRectangle(cornerRadius: HUDMetrics.radius).strokeBorder(Color.hudLineStrong, lineWidth: HUDMetrics.hairline))
+                    .frame(maxWidth: 260, maxHeight: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: AppMetrics.fieldRadius, style: .continuous))
             } else {
                 Label(attachment.name, systemImage: attachment.isImage ? "photo" : "paperclip")
-                    .font(.hudMono(11))
-                    .foregroundStyle(Color.hudInk.opacity(0.85))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
         }
         .task(id: attachment.path) {

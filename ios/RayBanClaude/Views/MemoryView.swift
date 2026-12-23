@@ -37,13 +37,13 @@ struct MemoryView: View {
 
                     Section {
                         if memory.items.isEmpty {
-                            Text("Nothing remembered yet.").foregroundStyle(Color.hudMuted)
+                            Text("Nothing remembered yet.").foregroundStyle(Color.secondary)
                         }
                         ForEach(memory.items.reversed()) { item in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.text)
                                 Text(item.created, format: .dateTime.day().month().year())
-                                    .font(.hudMono(10)).foregroundStyle(Color.hudMuted)
+                                    .font(.caption).foregroundStyle(Color.secondary)
                             }
                         }
                         .onDelete { offsets in
@@ -52,7 +52,7 @@ struct MemoryView: View {
                             memory.remove(at: IndexSet(offsets.map { count - 1 - $0 }))
                         }
                     } header: {
-                        HUDLabel("Remembered (\(memory.items.count))")
+                        Text("Remembered (\(memory.items.count))")
                     } footer: {
                         Text("Swipe left to delete.")
                     }
@@ -64,10 +64,8 @@ struct MemoryView: View {
                     }
                 }
             }
-            .hudSection()
         }
         .navigationTitle("Memory")
-        .hudList()
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showImport) { MemoryImportView(memory: memory) }
         .confirmationDialog("Really delete all \(memory.items.count) entries?", isPresented: $confirmClear, titleVisibility: .visible) {
@@ -102,22 +100,19 @@ struct MemoryImportView: View {
                         .font(.callout)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.hudBackground.opacity(0.7), in: RoundedRectangle(cornerRadius: HUDMetrics.radius))
-                        .overlay(RoundedRectangle(cornerRadius: HUDMetrics.radius)
-                            .strokeBorder(Color.hudLineStrong, lineWidth: HUDMetrics.hairline))
+                        .background(Color.appField, in: RoundedRectangle(cornerRadius: AppMetrics.fieldRadius, style: .continuous))
                     Button {
                         UIPasteboard.general.string = Self.prompt
                         copied = true
                     } label: {
-                        Label(copied ? "Copied ✓" : "Copy question", systemImage: "doc.on.doc")
+                        Label(copied ? "Copied" : "Copy question", systemImage: "doc.on.doc")
                     }
                     step(2, "Copy Claude's answer and paste it below.")
                 } header: {
-                    HUDLabel("How it works")
+                    Text("How it works")
                 } footer: {
                     Text("Even easier on the PC: the Claude desktop app is linked with RayBan Claude. Just say \"Transfer what you know about me to the glasses\" there – Claude writes it straight here.")
                 }
-                .hudSection()
 
                 Section {
                     TextEditor(text: $text)
@@ -128,13 +123,11 @@ struct MemoryImportView: View {
                         if let pasted = strings.first { text = pasted }
                     }
                 } header: {
-                    HUDLabel("Claude's answer")
+                    Text("Claude's answer")
                 } footer: {
                     Text("Each line becomes an entry. Skim through and delete anything Claude shouldn't know – everything stays only on this iPhone.")
                 }
-                .hudSection()
             }
-            .hudList()
             .navigationTitle("From the Claude app")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -154,7 +147,7 @@ struct MemoryImportView: View {
 
     private func step(_ number: Int, _ text: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            HUDStepBadge(number: number)
+            StepBadge(number: number)
             Text(text)
         }
     }
