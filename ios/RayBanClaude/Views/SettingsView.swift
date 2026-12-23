@@ -285,7 +285,10 @@ struct SettingsView: View {
             }
             Toggle("Save glasses battery", isOn: $viewModel.config.glassesBatterySaver)
             if viewModel.config.glassesBatterySaver {
-                Text("\"Hey Claude\" is heard by the iPhone, so keep it within earshot. Answers still play on the glasses. With gestures on, double-tap the glasses to talk through their microphone.")
+                Toggle("Ask through the glasses' microphone", isOn: $viewModel.config.questionsOnGlasses)
+                Text(viewModel.config.questionsOnGlasses
+                     ? "The iPhone hears \"Hey Claude\", so keep it within earshot. Wait for the chime, then ask: the glasses' microphone takes over until the conversation is finished."
+                     : "The iPhone hears \"Hey Claude\" and your question, so keep it within earshot. Answers still play on the glasses.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
