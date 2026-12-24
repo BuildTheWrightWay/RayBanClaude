@@ -181,6 +181,7 @@ final class SpeechManager: NSObject, ObservableObject {
     /// Every recognition session gets a number – callbacks from old sessions are ignored
     private var generation = 0
     private var standbyRetries = 0
+    private var lastRecognitionError: String?
 
     /// Restart standby regularly: recognition via Apple's servers is limited to about a minute;
     /// on-device the limit doesn't apply – then less often (otherwise the text grows endlessly, and in the
@@ -363,6 +364,7 @@ final class SpeechManager: NSObject, ObservableObject {
         do {
             try startListening(mode: .standby)
         } catch {
+            lastRecognitionError = "\(error)"
             scheduleStandbyRestart()
         }
     }
@@ -414,9 +416,11 @@ final class SpeechManager: NSObject, ObservableObject {
             let text = result?.bestTranscription.formattedString
             let isFinal = result?.isFinal ?? false
             let failed = error != nil
+            let reason = error.map { ($0 as NSError).domain + " \(($0 as NSError).code)" }
             Task { @MainActor [weak self] in
                 guard let self, self.generation == session, self.listenMode != nil else { return }
                 if let text { self.handleTranscript(text, isFinal: isFinal) }
+                if let reason { self.lastRecognitionError = reason }
                 if failed && !self.pauseHandled { self.handleRecognitionEnd() }
             }
         }
@@ -601,6 +605,11 @@ final class SpeechManager: NSObject, ObservableObject {
     private func scheduleStandbyRestart() {
         stopListening()
         standbyRetries += 1
+        // Say it once in the chat – otherwise nobody knows why "Hey Claude" no longer reacts
+        if standbyRetries == 4 {
+            let locked = UIApplication.shared.applicationState != .active ? "in the background" : "in the foreground"
+            onVoiceNote?("\"Hey Claude\" is not listening \(locked): \(lastRecognitionError ?? "unknown reason")")
+        }
         let delay = min(0.3 * Double(standbyRetries), 5.0)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.listenMode == nil, !self.isSpeaking, self.wakeWordEnabled else { return }

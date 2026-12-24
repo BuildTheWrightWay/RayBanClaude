@@ -20,6 +20,17 @@ final class AudioSessionManager {
         case phoneMic
     }
 
+    /// Last time iOS moved sound or microphone to another device
+    private(set) var lastRouteChange: Date = .distantPast
+
+    /// Wait until the route has been left alone for 2 s (at most `limit`)
+    func waitUntilRouteIsQuiet(limit: TimeInterval = 6) async {
+        let deadline = Date().addingTimeInterval(limit)
+        while Date().timeIntervalSince(lastRouteChange) < 2, Date() < deadline, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+
     /// Takes effect with the next `configureForVoiceChat()`
     var profile: Profile = .glassesMic
 
@@ -142,6 +153,7 @@ final class AudioSessionManager {
     }
 
     @objc private func handleRouteChange(notification: Notification) {
+        lastRouteChange = Date()
         guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
         // Glasses (back) or route changed externally → take the glasses back

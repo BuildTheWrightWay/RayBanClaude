@@ -98,6 +98,13 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var sessionPaused = false
     /// A camera has already run on this session – a restart can fail according to Meta issue #260
     private var sessionHadCamera = false
+    /// Why the glasses ended the last session (Meta reports it separately from the state)
+    private var sessionError: DeviceSessionError?
+    /// What happened during the last camera start, step by step – shown when a photo fails
+    private(set) var cameraTrail: [String] = []
+    private var trailStart = Date()
+    /// Photo attempts: which way of picking the glasses to use next
+    private var useAutomaticSelector = true
     /// Consecutive failed session rebuilds
     private var sessionFailures = 0
     /// Inputs have already left the initial `.inactive` state once
@@ -119,11 +126,13 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private let hfpSettleDelay: UInt64 = 2_000_000_000       // 2 s according to the Meta docs
     private let photoTimeout: UInt64 = 12_000_000_000         // 12 s
     /// How long the camera stays on after a photo (for quick follow-up questions), then it switches off
-    private let cameraKeepAlive: UInt64 = 6_000_000_000       // 6 s – the camera is the biggest battery drain
+    private let cameraKeepAlive: UInt64 = 10_000_000_000      // 10 s – the camera is the biggest battery drain
     /// Wait at most this long for a running stream
     private let streamReadyTimeout: TimeInterval = 35
     /// Camera restart on the running session – then fall back: rebuild the session
     private let cameraRestartTimeout: TimeInterval = 8
+    private let cameraAttempts = 3
+    private let cameraTotalTimeout: TimeInterval = 60
     /// Let the exposure settle briefly after the camera starts
     private let exposureSettleDelay: UInt64 = 400_000_000      // 0.4 s
     /// A photo that is nearly black is retried this many times, after `blackRetryDelay`
@@ -301,18 +310,43 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Start the camera and wait for the stream. If it doesn't restart on the continuing session
     /// (Meta issue #260), the whole session is rebuilt once (with at least a 2 s pause).
     private func bringUpCamera() async -> Bool {
-        let reused = sessionHadCamera && deviceSession != nil
-        prepareCapture()
-        idleStopTask?.cancel() // don't switch off during startup
-        if await waitForStreaming(timeout: reused ? cameraRestartTimeout : streamReadyTimeout) { return true }
-        guard reused, isArmed, !isRunning, !sessionPaused else { return false }
-        print("[Glasses] Camera does not restart on the running session – rebuilding session")
-        startTask?.cancel()
-        startTask = nil
-        teardown(status: .connecting)
-        prepareCapture()
-        idleStopTask?.cancel()
-        return await waitForStreaming(timeout: streamReadyTimeout)
+        cameraTrail = []
+        trailStart = Date()
+        let started = Date()
+        for attempt in 1...cameraAttempts {
+            sessionError = nil
+            trail("attempt \(attempt)")
+            let reused = sessionHadCamera && deviceSession != nil
+            prepareCapture()
+            idleStopTask?.cancel() // don't switch off during startup
+            if await waitForStreaming(timeout: reused ? cameraRestartTimeout : streamReadyTimeout) { return true }
+            guard isArmed, !isRunning, !sessionPaused, attempt < cameraAttempts,
+                  !needsUser, Date().timeIntervalSince(started) < cameraTotalTimeout else { break }
+            // Clean slate with a pause, and pick the glasses the other way next time
+            startTask?.cancel()
+            startTask = nil
+            sessionTask?.cancel()
+            sessionTask = nil
+            sessionAttempt += 1
+            let status = connectionStatus
+            teardown(status: .connecting)
+            useAutomaticSelector.toggle()
+            try? await Task.sleep(nanoseconds: UInt64(sessionGap * 1_000_000_000))
+            if attempt + 1 == cameraAttempts, case .error = status { connectionStatus = status }
+        }
+        trail("gave up")
+        if !connectionStatus.isReady, case .error = connectionStatus { return false }
+        connectionStatus = .error(sessionError.map { describe($0) } ?? "The glasses did not start the camera")
+        return false
+    }
+
+    /// Trying again is pointless until the user does something in the Meta AI app
+    private var needsUser: Bool {
+        guard wearables.registrationState == .registered else { return true }
+        switch sessionError {
+        case .datAppOnTheGlassesUpdateRequired, .insufficientSDKVersion, .batteryCritical, .notRegistered: return true
+        default: return false
+        }
     }
 
     private func waitForStreaming(timeout: TimeInterval) async -> Bool {
@@ -335,8 +369,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         idleStopTask = Task { [weak self, cameraKeepAlive] in
             try? await Task.sleep(nanoseconds: cameraKeepAlive)
             guard !Task.isCancelled, let self, self.isArmed else { return }
-            self.startTask?.cancel()
-            self.startTask = nil
+            // Never cut off a camera that is still starting
+            if self.startTask != nil || self.photoWaiter != nil {
+                self.scheduleIdleStop()
+                return
+            }
             if self.keepsSession {
                 self.stopCamera(status: self.restingStatus)
             } else {
@@ -392,6 +429,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 }
             }
         } catch {
+            trail("permission: \(error)")
             connectionStatus = .error("Camera permission not possible: \(error.localizedDescription)")
             return false
         }
@@ -454,6 +492,39 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         return devices.min { rank($0) < rank($1) }?.identifier
     }
 
+    /// Meta's own way to pick the glasses. It fills in a moment later, so wait until it has found a pair.
+    private func readyAutomaticSelector() async -> AutoDeviceSelector? {
+        let selector = AutoDeviceSelector(wearables: wearables)
+        let found = await withTaskGroup(of: Bool.self) { group -> Bool in
+            group.addTask {
+                for await device in selector.activeDeviceStream() where device != nil { return true }
+                return false
+            }
+            group.addTask { [deviceArrivalTimeout] in
+                try? await Task.sleep(nanoseconds: UInt64(deviceArrivalTimeout * 1_000_000_000))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        if !found { trail("automatic pick found nothing") }
+        return found ? selector : nil
+    }
+
+    /// The reason can arrive a moment after the session has stopped
+    private func waitForReason() async {
+        for _ in 0..<10 where sessionError == nil {
+            try? await Task.sleep(nanoseconds: pollInterval)
+        }
+    }
+
+    private func trail(_ step: String) {
+        let seconds = String(format: "%.1f", Date().timeIntervalSince(trailStart))
+        print("[Glasses] \(seconds)s \(step)")
+        if cameraTrail.count < 30 { cameraTrail.append("\(seconds)s \(step)") }
+    }
+
     /// Create and start the session and (with gestures) attach the inputs
     private func openSession() async -> DeviceSession? {
         connectionStatus = .connecting
@@ -472,10 +543,23 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             // Named device, not AutoDeviceSelector: that one fills in asynchronously and is still
             // empty right after the tap, which fails with noEligibleDevice (see Meta's BirdSpotter sample)
             guard let identifier = await pairedDeviceIdentifier() else {
+                trail("no glasses listed")
                 connectionStatus = .error("No paired glasses found. Connect them in the Meta AI app, then \"Connect glasses via Meta AI\".")
                 return nil
             }
-            session = try wearables.createSession(deviceSelector: SpecificDeviceSelector(device: identifier))
+            if let device = Wearables.shared.deviceForIdentifier(identifier) {
+                trail("\(Self.modelName(device.deviceType())), link \(device.linkState), \(device.compatibility()), worn \(device.donState)")
+            }
+            // Meta: the Bluetooth audio route must have settled before a session starts
+            await AudioSessionManager.shared.waitUntilRouteIsQuiet()
+            guard !Task.isCancelled, isArmed else { return nil }
+            if useAutomaticSelector, let selector = await readyAutomaticSelector() {
+                trail("picked automatically")
+                session = try wearables.createSession(deviceSelector: selector)
+            } else {
+                trail("picked by name")
+                session = try wearables.createSession(deviceSelector: SpecificDeviceSelector(device: identifier))
+            }
         } catch {
             connectionStatus = .error(describe(error))
             return nil
@@ -485,6 +569,16 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         session.statePublisher.listen { [weak self] state in
             Task { @MainActor [weak self] in self?.handle(sessionState: state, of: session) }
         }.store(in: sessionTokens)
+        session.errorPublisher.listen { [weak self] error in
+            Task { @MainActor [weak self] in
+                guard let self, self.deviceSession === session || self.deviceSession == nil else { return }
+                self.sessionError = error
+                self.trail("glasses reported: \(error)")
+                self.connectionStatus = .error(self.describe(error))
+                await self.handleUpdateRequirement(error)
+            }
+        }.store(in: sessionTokens)
+        trail("starting session")
         do {
             try session.start()
         } catch {
@@ -493,8 +587,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             return nil
         }
         guard await waitUntilStarted(session), deviceSession === session else {
+            await waitForReason()
             if deviceSession === session {
-                teardown(status: .error("Glasses not responding. Switched on, temples open, within Bluetooth range?"))
+                teardown(status: .error(sessionError.map { describe($0) } ?? "Glasses not responding. Switched on, temples open, within Bluetooth range?"))
             }
             return nil
         }
@@ -591,6 +686,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     private func handle(state: StreamState) {
+        trail("camera \(state)")
         switch state {
         case .streaming:
             isRunning = true
@@ -620,7 +716,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             return // Stream keeps running
         }
         let message = describe(error)
-        print("[Glasses] Error: \(message)")
+        trail("camera reported: \(error)")
         failCamera(message)
     }
 
@@ -722,6 +818,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func handle(sessionState state: DeviceSessionState, of session: DeviceSession) {
         guard deviceSession === session else { return } // old session
+        trail("session \(state)")
         switch state {
         case .paused:
             sessionPaused = true
@@ -733,7 +830,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             if gesturesEnabled, inputs == nil { scheduleInputsAttach(to: session, waitForDevice: true) }
         case .stopped:
             // Ended externally: tap and hold on the touchpad, temples closed, glasses off
-            sessionEnded()
+            Task { [weak self] in
+                await self?.waitForReason()
+                guard let self, self.deviceSession === session else { return }
+                self.sessionEnded()
+            }
         case .idle, .starting, .stopping:
             break
         }
@@ -748,7 +849,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         let status: FrameSourceStatus = isArmed
             ? (connectionStatus.isReady || connectionStatus == .connecting ? .standby : connectionStatus)
             : .disconnected
-        teardown(status: status)
+        // Say why instead of quietly going back to "Ready"
+        if isArmed, status == .standby, let sessionError {
+            teardown(status: .error(describe(sessionError)))
+        } else {
+            teardown(status: status)
+        }
         scheduleSessionRetry()
     }
 
