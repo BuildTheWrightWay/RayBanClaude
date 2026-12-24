@@ -56,7 +56,7 @@ final class ClaudeBridge: NSObject, ObservableObject {
     /// Set on 401/429 – then do not reconnect endlessly, leave the message in place
     private var authFailure: String?
     private var pingTimer: Timer?
-    private let maxReconnectAttempts = 8
+    private let maxReconnectDelay: TimeInterval = 30
 
     /// Address currently being connected to or connected with
     private var activeHost = ""
@@ -104,8 +104,8 @@ final class ClaudeBridge: NSObject, ObservableObject {
             openWebSocket()
             return
         }
+        reconnectAttempts = 0 // also for an attempt under way: if it fails, the next one follows quickly
         guard case .failed = state else { return }
-        reconnectAttempts = 0
         reconnectWork?.cancel()
         reconnectWork = nil
         hostQueue.removeAll()
@@ -317,6 +317,26 @@ final class ClaudeBridge: NSObject, ObservableObject {
         scheduleReconnect()
     }
 
+    /// Offline, but new attempts keep coming on their own (not after a manual disconnect or a rejected token)
+    var keepsTrying: Bool {
+        !isManualDisconnect && authFailure == nil && config.connectionMode == .channel && !config.channelToken.isEmpty
+    }
+
+    /// App came to the front: don't wait for the next attempt – and check a connection that only looks alive
+    func reconnectNow() {
+        guard keepsTrying else { return }
+        if state == .connected {
+            sendPing()
+            return
+        }
+        guard case .failed = state else { return }
+        reconnectAttempts = 0
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        hostQueue.removeAll()
+        openWebSocket()
+    }
+
     private var unreachableMessage: String {
         if config.hasRemoteHost { return "PC not reachable – is it running, and is Tailscale on on the iPhone?" }
         return onLocalNetwork
@@ -328,12 +348,9 @@ final class ClaudeBridge: NSObject, ObservableObject {
     /// and two paths triggered reconnects in parallel.
     private func scheduleReconnect() {
         guard !isManualDisconnect, authFailure == nil, config.connectionMode == .channel, reconnectWork == nil else { return }
-        guard reconnectAttempts < maxReconnectAttempts else {
-            state = .failed(unreachableMessage) // A network change starts a new attempt
-            return
-        }
+        // Never give up: 1, 2, 4 … then every 30 s, so nobody has to tap "Reconnect"
+        let delay = min(pow(2.0, Double(min(reconnectAttempts, 5))), maxReconnectDelay)
         reconnectAttempts += 1
-        let delay = min(pow(2.0, Double(reconnectAttempts - 1)), 30.0)
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -349,17 +366,19 @@ final class ClaudeBridge: NSObject, ObservableObject {
     private func startPingTimer() {
         pingTimer?.invalidate()
         pingTimer = Timer.scheduledTimer(withTimeInterval: 25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.sendPing() }
+        }
+    }
+
+    private func sendPing() {
+        guard let socket = webSocket else { return }
+        socket.sendPing { [weak self] error in
+            guard let error else { return }
+            print("[Connection] Ping failed: \(error.localizedDescription)")
+            // Don't leave a dead connection standing (e.g. tunnel gone)
             Task { @MainActor [weak self] in
-                guard let socket = self?.webSocket else { return }
-                socket.sendPing { error in
-                    guard let error else { return }
-                    print("[Connection] Ping failed: \(error.localizedDescription)")
-                    // Don't leave a dead connection standing (e.g. tunnel gone)
-                    Task { @MainActor [weak self] in
-                        guard let self, socket === self.webSocket else { return }
-                        self.connectionLost()
-                    }
-                }
+                guard let self, socket === self.webSocket else { return }
+                self.connectionLost()
             }
         }
     }

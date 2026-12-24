@@ -62,12 +62,18 @@ enum WakeWord {
 final class Chime {
     static let shared = Chime()
     private var player: AVAudioPlayer?
-    private let wav = Chime.makeWAV()
+    private let wav = Chime.makeWAV(tones: [(784, 0.09), (1175, 0.13)])
+    private let tickWav = Chime.makeWAV(tones: [(620, 0.05)])
 
-    func play() {
+    func play() { play(wav, volume: 0.7) }
+
+    /// Soft tick: "Claude is still working on it"
+    func tick() { play(tickWav, volume: 0.25) }
+
+    private func play(_ data: Data, volume: Float) {
         do {
-            let player = try AVAudioPlayer(data: wav)
-            player.volume = 0.7
+            let player = try AVAudioPlayer(data: data)
+            player.volume = volume
             player.play()
             self.player = player
         } catch {
@@ -76,9 +82,8 @@ final class Chime {
     }
 
     /// 16-bit mono WAV with two short sine tones (G5, D6) and soft edges
-    private static func makeWAV() -> Data {
+    private static func makeWAV(tones: [(frequency: Double, seconds: Double)]) -> Data {
         let sampleRate = 44_100.0
-        let tones: [(frequency: Double, seconds: Double)] = [(784, 0.09), (1175, 0.13)]
         var samples: [Int16] = []
         for tone in tones {
             let count = Int(sampleRate * tone.seconds)
