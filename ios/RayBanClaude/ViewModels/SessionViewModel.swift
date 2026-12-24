@@ -78,6 +78,16 @@ final class SessionViewModel: ObservableObject {
     private var lastPhoto: (data: Data, date: Date)?
     /// For this long the last photo still counts as "the photo from just now"
     private let lastPhotoValidity: TimeInterval = 120
+    /// Soft ticks while Claude is thinking
+    private var tickTask: Task<Void, Never>?
+    private let tickInterval: UInt64 = 3_000_000_000
+    /// Spoken connection notices: only for a real loss, and only once each
+    private var connectionNotice: Task<Void, Never>?
+    private var wasConnected = false
+    private var lossAnnounced = false
+    private var lastNotice = Date.distantPast
+    /// Unclear answer to an approval: ask again only once
+    private var askedYesNoAgain = false
     /// Route of the question currently being processed
     private var processingRoute: Route = .none
 
@@ -227,6 +237,7 @@ final class SessionViewModel: ObservableObject {
 
     private func bridgeStateChanged(_ bridgeState: ClaudeBridge.ConnectionState) {
         isConnected = bridgeState == .connected
+        updateConnectionNotice(connected: isConnected)
         switch bridgeState {
         case .connected:
             errorMessage = nil
@@ -243,8 +254,65 @@ final class SessionViewModel: ObservableObject {
             if route == .direct {
                 activateDirect()
             } else if state != .disconnected {
-                speechManager.releaseMicrophone()
+                if staysAwakeOffline {
+                    speechManager.keepRecordingWhileOffline()
+                } else {
+                    speechManager.releaseMicrophone()
+                }
                 state = .disconnected
+            }
+        }
+    }
+
+    /// Keep the app running while it reconnects by itself – with the iPhone locked only if pocket mode is on
+    private var staysAwakeOffline: Bool {
+        bridge.keepsTrying && config.wakeWordEnabled
+            && (config.listenWhenLocked || UIApplication.shared.applicationState != .background)
+    }
+
+    /// Say once that the connection is gone or back – not when it only flickers, and never over someone talking
+    private func updateConnectionNotice(connected: Bool) {
+        if !connected, !bridge.keepsTrying { // disconnected on purpose or token rejected
+            connectionNotice?.cancel()
+            wasConnected = false
+            lossAnnounced = false
+            return
+        }
+        guard connected != wasConnected else { return }
+        wasConnected = connected
+        connectionNotice?.cancel()
+        guard connected == lossAnnounced else { return } // back before the loss was even mentioned
+        // Several notices in a short time → the signal comes and goes: wait longer
+        let recently = Date().timeIntervalSince(lastNotice) < 60
+        let delay: UInt64 = connected ? (recently ? 10 : 2) : (recently ? 30 : 5)
+        connectionNotice = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            // Wait for a gap, but not forever – an old notice helps nobody
+            for _ in 0..<30 {
+                guard !Task.isCancelled, let self else { return }
+                if self.speechManager.isFreeForCue {
+                    self.speechManager.announce(connected ? "Back online" : "Lost the connection")
+                    self.lossAnnounced = !connected
+                    self.lastNotice = Date()
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            // Never got the chance to say "Back online": the matter is settled anyway
+            if connected, !Task.isCancelled { self?.lossAnnounced = false }
+        }
+    }
+
+    /// Soft tick every few seconds while Claude is thinking
+    private func startTicking() {
+        tickTask?.cancel()
+        tickTask = Task { [weak self, tickInterval] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: tickInterval)
+                guard !Task.isCancelled, let self, self.isProcessing else { return }
+                if self.state == .thinking, self.pendingPermission == nil, self.speechManager.isFreeForCue {
+                    Chime.shared.tick()
+                }
             }
         }
     }
@@ -298,7 +366,8 @@ final class SessionViewModel: ObservableObject {
         speechManager.onSpeechFinished = { [weak self] in
             guard let self, self.state == .speaking else { return }
             // canTalk instead of isConnected – otherwise there was never a follow-up without a PC (direct)
-            if self.config.autoListen && self.canTalk {
+            // An approval always needs an answer, so listen for it in any case
+            if self.config.autoListen || self.pendingPermission != nil, self.canTalk {
                 // Wait briefly for a follow-up – with the wake word, return to standby afterwards
                 self.startListening(noSpeechTimeout: self.config.wakeWordEnabled ? self.followUpTimeout : nil)
             } else {
@@ -350,6 +419,8 @@ final class SessionViewModel: ObservableObject {
         if !isProcessing { speechManager.inConversation = false } // over → back to the iPhone's microphone
         if canTalk && config.wakeWordEnabled {
             speechManager.enterStandby()
+        } else if !canTalk, staysAwakeOffline {
+            speechManager.keepRecordingWhileOffline()
         } else if isProcessing, speechManager.inConversation {
             speechManager.stopListening() // keep the glasses' microphone for the follow-up
         } else {
@@ -373,6 +444,7 @@ final class SessionViewModel: ObservableObject {
             }
         case .active:
             Task { await phoneActions.refreshTimers() }
+            bridge.reconnectNow()
             // If the glasses were released before suspending, the gestures come back now
             if activeFrameSource == .rayBan, canTalk { rayBanManager.restoreGestureSession() }
             if !speechManager.isSpeaking, !speechManager.isListening, state != .disconnected { goIdle() }
@@ -590,9 +662,17 @@ final class SessionViewModel: ObservableObject {
 
     private func handleUserSpeech(_ text: String) async {
         // Open approval or follow-up question? Then "yes"/"no" is the answer to it.
-        if let request = pendingPermission, let allow = Self.interpretYesNo(text) {
-            await answerPermission(request, allow: allow)
-            goIdle()
+        if let request = pendingPermission {
+            if let allow = Self.interpretApproval(text) {
+                await answerPermission(request, allow: allow)
+                goIdle()
+            } else if askedYesNoAgain {
+                notice = "Approval still open – say \"Hey Claude, yes\" or \"no\", or tap"
+                goIdle()
+            } else {
+                askedYesNoAgain = true
+                speak("Sorry, yes or no?", audioPath: nil)
+            }
             return
         }
         if let confirmation = phoneActions.confirmation, confirmation.options.count == 1, let yes = Self.interpretYesNo(text) {
@@ -619,6 +699,7 @@ final class SessionViewModel: ObservableObject {
         isProcessing = true
         processingRoute = currentRoute
         errorMessage = nil
+        startTicking()
         goIdle() // while Claude is thinking, the app keeps responding to "Hey Claude"
         // Like Meta AI: photo only if the question needs one – otherwise the camera stays off
         let image = VisionIntent.needsImage(text) ? await photoForQuestion() : nil
@@ -780,6 +861,8 @@ final class SessionViewModel: ObservableObject {
     private func finishProcessing() {
         watchdog?.cancel()
         watchdog = nil
+        tickTask?.cancel()
+        tickTask = nil
         isProcessing = false
         if state == .thinking { state = restingState }
         // Ended without an answer (error, timeout)? Then nothing else would hang up the link to the glasses.
@@ -882,10 +965,34 @@ final class SessionViewModel: ObservableObject {
     private func handlePermissionRequest(_ request: PermissionRequest) {
         pendingPermission = request
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        askedYesNoAgain = false
         // Hands-free: read the question aloud, then answer with "yes"/"no"
-        let question = "Claude wants to run \(request.toolName). \(request.description). Allow?"
-        speak(question, audioPath: nil)
+        speak(Self.spokenQuestion(for: request), audioPath: nil)
     }
+
+    /// Tool and purpose in a few words. If something is left out, it says so – nobody should approve blindly.
+    private static func spokenQuestion(for request: PermissionRequest) -> String {
+        let tool = (request.toolName.components(separatedBy: "__").last ?? request.toolName)
+            .replacingOccurrences(of: "_", with: " ")
+        let words = request.description.split(whereSeparator: \.isWhitespace)
+        let purpose = words.prefix(spokenPurposeWords).joined(separator: " ")
+        var question = "Claude wants to use \(tool)."
+        if !purpose.isEmpty { question += " \(purpose)." }
+        if words.count > spokenPurposeWords { question += " There is more on the iPhone's screen." }
+        return question + " Yes or no?"
+    }
+
+    private static let spokenPurposeWords = 20
+
+    /// Stricter than `interpretYesNo`: only a short, clear yes approves. Everything else is asked again.
+    static func interpretApproval(_ text: String) -> Bool? {
+        guard let answer = interpretYesNo(text) else { return nil }
+        guard answer else { return false }
+        let words = text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        return words.count <= 4 && words.contains(where: approvalWords.contains) ? true : nil
+    }
+
+    private static let approvalWords: Set<String> = ["yes", "yeah", "yep", "allow", "approve", "okay", "ok", "sure", "ja", "erlauben", "sí", "si", "permitir"]
 
     func answerPermission(_ request: PermissionRequest, allow: Bool) async {
         pendingPermission = nil
@@ -898,7 +1005,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     private static let yesWords = ["ja", "jawohl", "jo", "erlauben", "erlaube", "okay", "ok", "klar", "mach", "yes", "gerne", "anrufen", "senden", "los", "yeah", "yep", "sure", "allow", "approve", "go", "call", "send", "please", "sí", "si", "dale", "claro", "listo", "permitir", "permito", "aprobar", "llamar", "enviar", "manda", "mandá", "vale", "adelante", "bueno"]
-    private static let noWords = ["nein", "nö", "ne", "nicht", "ablehnen", "lehne", "stopp", "stop", "no", "abbrechen", "nope", "deny", "reject", "cancel", "never", "nop", "nunca", "cancelar", "cancela", "cancelá", "rechazar", "rechaza", "detente", "basta"]
+    private static let noWords = ["don", "dont", "not", "wait", "nein", "nö", "ne", "nicht", "ablehnen", "lehne", "stopp", "stop", "no", "abbrechen", "nope", "deny", "reject", "cancel", "never", "nop", "nunca", "cancelar", "cancela", "cancelá", "rechazar", "rechaza", "detente", "basta"]
 
     /// Read "yes"/"no" from a spoken answer (nil = unclear)
     static func interpretYesNo(_ text: String) -> Bool? {
