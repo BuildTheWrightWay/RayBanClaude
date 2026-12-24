@@ -57,7 +57,7 @@ struct ClaudeConfig: Codable, Equatable {
     /// glasses open all the time. The glasses' microphone is only used after a double tap on the glasses.
     var glassesBatterySaver: Bool = true
     /// With the battery saver: after "Hey Claude" move to the glasses' microphone for the question itself
-    var questionsOnGlasses: Bool = true
+    var questionsOnGlasses: Bool = false
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -85,7 +85,9 @@ struct ClaudeConfig: Codable, Equatable {
         case gatewayHost, remoteHost, gatewayPort, connectionMode, videoFrameInterval, videoJPEGQuality
         case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
-        case glassesGestures, glassesBatterySaver, questionsOnGlasses
+        case glassesGestures, glassesBatterySaver
+        /// New key: the old default (on) made every question wait for the microphone to move
+        case questionsOnGlasses = "questionsOnGlassesAfterChime"
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
