@@ -18,7 +18,11 @@ concurrency:
 jobs:
   screenshots:
     name: Simulator screenshots
-    runs-on: macos-26-intel
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,13 +62,17 @@ jobs:
       - name: Take screenshots
         run: |
           mkdir -p screenshots
+          FAILED=0
+          touch /tmp/start-marker
+          # A fresh simulator is busy for a while – open the app once first
+          xcrun simctl launch "$UDID" com.raybanclaude.app -demo || true
+          sleep 60
           shoot() {
             xcrun simctl terminate "$UDID" com.raybanclaude.app 2>/dev/null || true
-            xcrun simctl launch "$UDID" com.raybanclaude.app -demo "$@"
-            sleep 8
+            xcrun simctl launch --stdout="/tmp/$NAME.out" --stderr="/tmp/$NAME.err" "$UDID" com.raybanclaude.app -demo "$@" || true
+            sleep 20
             xcrun simctl io "$UDID" screenshot "screenshots/$NAME.png"
-            # Smoke test: is the app still running?
-            xcrun simctl spawn "$UDID" launchctl list | grep -q "com.raybanclaude.app" || { echo "App crashed ($NAME)"; exit 1; }
+            xcrun simctl spawn "$UDID" launchctl list | grep -q "com.raybanclaude.app" || { echo "App not running ($NAME)"; FAILED=1; }
           }
           NAME=1-gespraech shoot
           NAME=2-anruf-rueckfrage shoot -demoConfirm
@@ -76,16 +84,18 @@ jobs:
           NAME=7-settings-light shoot -demoSettings
           xcrun simctl ui "$UDID" content_size accessibility-large
           NAME=8-large-text shoot
-          ls -la screenshots
+          cp /tmp/*.out /tmp/*.err screenshots/ 2>/dev/null || true
+          exit $FAILED
 
       - name: Crash reports
-        if: failure()
-        run: ls -la ~/Library/Logs/DiagnosticReports/ 2>/dev/null | tail -20 || true
+        if: always()
+        run: |
+          find ~/Library/Logs/DiagnosticReports -name "RayBanClaude*" -newer /tmp/start-marker -exec cp {} screenshots/ \; || true
 
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ios-screenshots
+          name: ios-screenshots-${{ matrix.os }}
           path: screenshots/
           retention-days: 30
