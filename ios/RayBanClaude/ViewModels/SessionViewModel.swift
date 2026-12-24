@@ -740,7 +740,7 @@ final class SessionViewModel: ObservableObject {
             // Never swap in an iPhone photo silently – say why the glasses could not take one
             if activeFrameSource == .rayBan {
                 transcript.append(TranscriptMessage(role: .system,
-                                                    text: "👓 Glasses camera failed: \(rayBanManager.connectionStatus.label)"))
+                                                    text: "👓 Glasses camera failed: \(rayBanManager.connectionStatus.label)\n\(rayBanManager.cameraTrail.joined(separator: "\n"))"))
             }
             return nil
         }
@@ -899,11 +899,17 @@ final class SessionViewModel: ObservableObject {
         do {
             // Reply even without a photo – otherwise Claude waits in vain
             try await bridge.send(.init(id: "photo-\(UUID().uuidString.prefix(8))",
-                                        text: photo == nil ? "(Photo not possible – camera not ready)" : "",
+                                        text: photo == nil ? "(Photo not possible: \(photoProblem))" : "",
                                         source: activeFrameSource, mode: modeManager.activeMode, image: photo, inReplyTo: id))
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Reason for the PC, so the log there shows it too
+    private var photoProblem: String {
+        guard activeFrameSource == .rayBan else { return "camera not ready" }
+        return ([rayBanManager.connectionStatus.label] + rayBanManager.cameraTrail).joined(separator: " | ")
     }
 
     // MARK: - Phone actions (tool phone_action)
